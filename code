@@ -1,0 +1,152 @@
+"""
+Detecting Corruption Patterns in Public Spending (Big Data Demo)
+---------------------------------------------------------------
+This script:
+ 1. Generates synthetic procurement data.
+ 2. Adds corruption-like anomalies (single-bid, inflated prices, favored vendors).
+ 3. Applies rule-based and machine learning detection.
+ 4. Builds a vendor-entity network and identifies influential nodes.
+ 5. Visualizes patterns and exports results.
+
+Author: Your Name
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import networkx as nx
+from sklearn.ensemble import IsolationForest
+import datetime
+
+# --------------------------
+# 1. Generate synthetic procurement data
+# --------------------------
+np.random.seed(42)
+n = 1500
+start_date = datetime.date(2020,1,1)
+dates = [start_date + datetime.timedelta(days=int(x))
+         for x in np.random.exponential(400, size=n).cumsum() % 2000]
+
+entities = [f"Entity_{i}" for i in np.random.choice(range(1,31), size=n)]
+vendor_pool = [f"Vendor_{i}" for i in range(1,201)]
+vendors = np.random.choice(vendor_pool, size=n)
+
+categories = np.random.choice(['IT', 'Construction', 'Supplies', 'Consulting'],
+                              size=n, p=[0.25,0.35,0.25,0.15])
+base_price = {'IT': 1000, 'Construction': 50000, 'Supplies': 20, 'Consulting': 3000}
+quantity = np.random.randint(1,100, size=n)
+unit_price = [base_price[c]*np.random.lognormal(mean=0, sigma=0.25) for c in categories]
+amount = [unit_price[i]*quantity[i] for i in range(n)]
+
+num_bidders = np.random.choice([1,2,3,4,5], size=n, p=[0.12,0.2,0.3,0.23,0.15])
+status = np.random.choice(['Completed','Ongoing','Cancelled'], size=n, p=[0.8,0.15,0.05])
+days_to_complete = np.random.poisson(lam=90, size=n)
+
+df = pd.DataFrame({
+    'contract_id': [f"C{str(i).zfill(6)}" for i in range(1,n+1)],
+    'date': dates,
+    'entity': entities,
+    'vendor_name': vendors,
+    'category': categories,
+    'quantity': quantity,
+    'unit_price': np.round(unit_price,2),
+    'amount': np.round(amount,2),
+    'num_bidders': num_bidders,
+    'days_to_complete': days_to_complete,
+    'status': status
+})
+
+# --------------------------
+# 2. Inject corruption-like anomalies
+# --------------------------
+# Favored vendors repeatedly winning from same entity
+fav_vendors = np.random.choice(vendor_pool, size=6, replace=False)
+for i, v in enumerate(fav_vendors):
+    ent = f"Entity_{i+1}"
+    idx = df.sample(n=np.random.randint(30,80), random_state=100+i).index
+    df.loc[idx, 'vendor_name'] = v
+    df.loc[idx, 'entity'] = ent
+
+# Inflated prices
+inflated_idx = df.sample(n=35, random_state=7).index
+df.loc[inflated_idx, 'unit_price'] *= np.random.uniform(4.5, 9.0, len(inflated_idx))
+df.loc[inflated_idx, 'amount'] = df.loc[inflated_idx, 'unit_price'] * df.loc[inflated_idx, 'quantity']
+
+# Single-bid projects for selected vendors
+sb_vendors = np.random.choice(vendor_pool, size=5, replace=False)
+for v in sb_vendors:
+    idx = df[df['vendor_name']==v].sample(frac=0.7, random_state=2).index
+    df.loc[idx, 'num_bidders'] = 1
+
+# Ghost payments
+ghost_idx = df.sample(n=6, random_state=11).index
+df.loc[ghost_idx, 'status'] = 'Cancelled'
+
+# --------------------------
+# 3. Rule-based indicators
+# --------------------------
+df['flag_single_bid'] = df['num_bidders'] == 1
+
+# Repeated vendor per entity
+win_counts = df.groupby(['entity','vendor_name']).size().rename('count').reset_index()
+stats = win_counts.groupby('entity')['count'].agg(['mean','std']).fillna(0).reset_index()
+win_counts = win_counts.merge(stats, on='entity', how='left')
+win_counts['is_repeated_vendor'] = win_counts['count'] > (win_counts['mean'] + 2*win_counts['std'])
+repeat_map = dict(zip(zip(win_counts['entity'], win_counts['vendor_name']), win_counts['is_repeated_vendor']))
+df['flag_repeated_vendor'] = df.apply(lambda r: repeat_map.get((r['entity'], r['vendor_name']), False), axis=1)
+
+# Inflated price relative to median
+cat_median = df.groupby('category')['unit_price'].median().rename('cat_median')
+df = df.join(cat_median, on='category')
+df['flag_price_inflation'] = df['unit_price'] > 4*df['cat_median']
+
+# --------------------------
+# 4. Unsupervised anomaly detection
+# --------------------------
+X = df[['unit_price','amount','quantity','num_bidders','days_to_complete']].fillna(0)
+iso = IsolationForest(n_estimators=200, contamination=0.02, random_state=42)
+df['iso_anomaly'] = iso.fit_predict(X) == -1
+
+# Combined suspicion score
+df['suspicion_score'] = df[['flag_single_bid','flag_repeated_vendor',
+                            'flag_price_inflation','iso_anomaly']].sum(axis=1)
+
+# --------------------------
+# 5. Network analysis (Entity ↔ Vendor)
+# --------------------------
+G = nx.Graph()
+for _, r in df.groupby(['entity','vendor_name']).size().reset_index(name='w').iterrows():
+    G.add_edge(r['entity'], r['vendor_name'], weight=int(r['w']))
+vendors = [v for v in df['vendor_name'].unique()]
+Vproj = nx.bipartite.weighted_projected_graph(G, vendors)
+deg = dict(Vproj.degree(weight='weight'))
+bet = nx.betweenness_centrality(Vproj, weight='weight')
+vendor_rank = pd.DataFrame({'vendor': list(deg.keys()),
+                            'degree': list(deg.values()),
+                            'betweenness': [bet[v] for v in deg]})
+vendor_rank = vendor_rank.sort_values(['degree','betweenness'], ascending=False)
+
+# --------------------------
+# 6. Results & Visuals
+# --------------------------
+print("\nTop suspicious contracts:")
+print(df.sort_values('suspicion_score', ascending=False).head(10)
+      [['contract_id','entity','vendor_name','amount','num_bidders','suspicion_score']])
+
+print("\nTop influential vendors:")
+print(vendor_rank.head(10))
+
+plt.figure(figsize=(8,4))
+plt.title("Suspicion score distribution")
+plt.hist(df['suspicion_score'], bins=range(0,6))
+plt.xlabel("Suspicion Score")
+plt.ylabel("Count")
+plt.show()
+
+# --------------------------
+# 7. Save results
+# --------------------------
+df.sort_values('suspicion_score', ascending=False).to_csv("suspicious_contracts.csv", index=False)
+vendor_rank.to_csv("vendor_network_centrality.csv", index=False)
+
+print("\nExported: suspicious_contracts.csv and vendor_network_centrality.csv")
